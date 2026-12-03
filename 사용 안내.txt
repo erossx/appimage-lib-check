@@ -1,0 +1,62 @@
+appimage-lib-check 사용 안내
+
+역할과 사용 상황
+
+Linux용 AppImage를 배포하기 전에 번들 라이브러리가 대상 Linux의 실행 파일이나 라이브러리가 요구하는 GNU ELF 버전과 심볼을 제공하는지 확인합니다. 소비 파일, 호스트 사본, AppDir의 번들 사본 세 개를 GNU readelf로 비교합니다.
+
+실행 환경
+
+Linux, Python 3.9 이상, GNU readelf가 필요합니다. readelf는 보통 binutils에 포함됩니다. 번들 사본은 추출이 끝난 AppDir에서 선택합니다.
+
+공식 저장소
+https://github.com/erossx/appimage-lib-check
+
+공식 릴리스
+https://github.com/erossx/appimage-lib-check/releases
+
+임시 폴더에서 시작
+
+공식 릴리스의 appimage-lib-check와 SHA256SUMS를 같은 임시 폴더에 둡니다. 그 폴더에서 다음 명령을 실행합니다.
+
+sha256sum --check SHA256SUMS && chmod +x appimage-lib-check
+./appimage-lib-check --version
+
+업데이트할 때도 최신 공식 릴리스의 두 파일을 새 임시 폴더에 받고 체크섬을 확인합니다. 일회성 작업을 마친 뒤 사용했던 임시 폴더를 정리할 수 있습니다.
+
+검사 방법
+
+./appimage-lib-check \
+  --consumer /경로/consumer.so \
+  --host-library /경로/host/libexample.so.1 \
+  --bundle-library /경로/AppDir/usr/lib/libexample.so.1
+
+--consumer에는 이 라이브러리를 직접 요구하는 ELF를 지정합니다.
+--host-library에는 대상 Linux에서 필요한 기능을 제공하는 사본을 지정합니다.
+--bundle-library에는 로더가 우선 선택할 AppDir 사본을 지정합니다.
+--json을 추가하면 CI에서 읽을 수 있는 JSON 보고서를 출력합니다.
+
+두 사본의 SONAME이 같아야 하고 세 파일의 ELF 클래스, 바이트 순서, 기계 아키텍처가 일치해야 합니다. 실제 로더 선택 순서와 앱 실행 결과는 별도로 확인합니다.
+
+종료 코드
+
+0은 선택한 번들 사본이 조사한 버전 요구사항을 충족했다는 뜻입니다.
+1은 호스트가 제공하는 필수 버전 또는 버전 지정 심볼이 번들 사본에서 빠졌다는 뜻입니다.
+2는 입력 오류 또는 판정 불가입니다. 오류 설명은 표준 오류로 출력합니다.
+
+첫 버전은 직접 의존성이 있는 GNU ELF 버전 지정 심볼을 검사합니다. 버전이 지정되지 않은 Wayland 심볼과 전이 의존성은 별도 확인 범위입니다.
+
+개발 검증
+
+Linux에서 C 컴파일러와 GNU readelf를 사용할 수 있을 때 다음 명령을 실행합니다.
+
+python3 -m unittest discover -s tests -v
+
+테스트는 임시 폴더에 공유 라이브러리를 만들고 검사 결과를 Linux 동적 로더의 결과와 비교합니다.
+
+관련 사례
+
+SteamOS에서 호스트 libmount가 요구하는 버전이 번들 libsystemd에서 빠진 사례
+https://github.com/ValveSoftware/SteamOS/issues/3041#issuecomment-6639936544
+
+Cockpit Tools에서 버전이 지정되지 않은 Wayland 심볼 때문에 실행이 실패한 사례
+https://github.com/jlcodes99/cockpit-tools/issues/3187

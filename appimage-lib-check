@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Check a selected AppImage library against a Linux consumer's versioned imports."""
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from typing import Optional
+
+
+VERSION = "0.1.0"
+DYNAMIC_ENTRY = re.compile(r"^\s*0x[0-9a-fA-F]+\s+\((SONAME|NEEDED)\).*\[([^\]]+)\]\s*$")
+VERSION_SECTION = re.compile(r"^Version (definition|needs) section .* contains (\d+) entr(?:y|ies):$")
+VERSION_PROVIDER = re.compile(r"^\s*\w+:\s+Version:\s+\d+\s+File:\s+(\S+)\s+Cnt:\s+(\d+)")
+VERSION_NEED = re.compile(r"^\s*\w+:\s+Name:\s+(\S+)\s+Flags:\s+(.*?)\s+Version:\s+(\d+)\s*$")
+VERSION_DEFINITION = re.compile(
+    r"^\s*\w+:\s+Rev:\s+\d+\s+Flags:\s+(.*?)\s+Index:\s+\d+\s+Cnt:\s+\d+\s+Name:\s+(\S+)\s*$"
+)
+SYMBOL_TABLE = re.compile(r"^Symbol table .* contains (\d+) entr(?:y|ies):$")
+SYMBOL_ROW = re.compile(
+    r"^\s*\d+:\s+[0-9a-fA-F]+\s+(?:\d+|0x[0-9a-fA-F]+)\s+\S+\s+(\S+)\s+(\S+)\s+"
+    r"(?:\[[^\]]+\]\s+)?(UND|ABS|COM|\d+)\s*(.*)$"
+)
+VERSIONED_IMPORT = re.compile(r"^(.+)@([^@\s]+)\s+\((\d+)\)$")
+
+
+@dataclass
+class Elf:
+    identity: tuple
+    soname: Optional[str]
+    needed: set
+    definitions: set
+    requirements: dict
+    imports: set
+    exports: set
+
+
+def readelf(path):
+    try:
+        if not path.is_file():
+            raise ValueError("expected a regular ELF file")
+        with path.open("rb") as file:
+            if file.read(4) != b"\x7fELF":
+                raise ValueError("expected an ELF file")
+        result = subprocess.run(
+            ["readelf", "--wide", "--file-header", "--dynamic", "--version-info", "--dyn-syms",
+             str(path.absolute())],
+            env=dict(os.environ, LC_ALL="C"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        if result.returncode or result.stderr:
+            detail = result.stderr.strip()[:500]
+            raise ValueError(f"GNU readelf could not read the ELF data {detail!r}")
+        return parse_elf(result.stdout)
+    except FileNotFoundError as error:
+        raise ValueError("GNU readelf was not found on PATH") from error
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"{str(path)!r}: {error}") from error
+
+
+def parse_versions(lines):
+    definitions = set()
+    requirements = {}
+    expected = {"definition": 0, "needs": 0}
+    seen = dict.fromkeys(expected, 0)
+    section = None
+    provider = None
+    remaining = 0
+    for line in lines:
+        if match := VERSION_SECTION.fullmatch(line):
+            section = match[1]
+            expected[section] = int(match[2])
+        elif line.startswith("Version symbols section "):
+            section = None
+        elif section == "definition" and (match := VERSION_DEFINITION.match(line)):
+            seen[section] += 1
+            if "BASE" not in match[1].split():
+                definitions.add(match[2])
+        elif section == "needs":
+            if match := VERSION_PROVIDER.match(line):
+                if remaining:
+                    raise ValueError("incomplete ELF version requirements")
+                seen[section] += 1
+                provider = match[1]
+                remaining = int(match[2])
+            elif match := VERSION_NEED.match(line):
+                if remaining < 1:
+                    raise ValueError("ELF version requirement has no provider entry")
+                remaining -= 1
+                name, flags, index = match.groups()
+                index = int(index)
+                requirement = (provider, name, "WEAK" in flags.split())
+                if index in requirements and requirements[index] != requirement:
+                    raise ValueError("conflicting ELF version indices")
+                requirements[index] = requirement
+    if remaining or seen != expected:
+        raise ValueError("incomplete ELF version tables")
+    return definitions, requirements
+
+
+def parse_symbols(lines, definitions):
+    imports = set()
+    exports = set()
+    expected = None
+    seen = 0
+    for line in lines:
+        if match := SYMBOL_TABLE.fullmatch(line):
+            if expected is not None:
+                raise ValueError("more than one dynamic symbol table")
+            expected = int(match[1])
+        match = SYMBOL_ROW.match(line)
+        if expected is None or not match:
+            continue
+        seen += 1
+        binding, visibility, section, name = match.groups()
+        # Entries with a version-need index also include copy relocations,
+        # which are marked as defined by readelf's section column.
+        requirement = VERSIONED_IMPORT.fullmatch(name)
+        if requirement:
+            if binding != "WEAK":
+                imports.add((requirement[1], requirement[2], int(requirement[3])))
+        elif section != "UND" and binding in {"GLOBAL", "WEAK", "UNIQUE", "GNU_UNIQUE"} \
+                and visibility in {"DEFAULT", "PROTECTED"}:
+            symbol, _, version = name.rpartition("@")
+            if symbol and version in definitions:
+                exports.add((symbol.removesuffix("@"), version))
+    if expected is None or seen != expected:
+        raise ValueError("missing or incomplete ELF dynamic symbol table")
+    return imports, exports
+
+
+def parse_elf(output):
+    lines = output.splitlines()
+    header = {}
+    dynamic = {"SONAME": set(), "NEEDED": set()}
+    for line in lines:
+        field, _, value = line.partition(":")
+        if field.strip() in {"Class", "Data", "Machine", "Type"}:
+            header[field.strip()] = value.strip()
+        match = DYNAMIC_ENTRY.search(line)
+        if match:
+            dynamic[match[1]].add(match[2])
+    identity = tuple(header.get(field) for field in ("Class", "Data", "Machine"))
+    if not all(identity) or not header.get("Type", "").startswith(("DYN ", "EXEC ")):
+        raise ValueError("expected a shared object or executable readable by GNU readelf")
+    if len(dynamic["SONAME"]) > 1:
+        raise ValueError("ELF has more than one SONAME")
+    soname = next(iter(dynamic["SONAME"]), None)
+    definitions, requirements = parse_versions(lines)
+    imports, exports = parse_symbols(lines, definitions)
+    return Elf(identity, soname, dynamic["NEEDED"], definitions, requirements, imports, exports)
+
+
+def compare(consumer, host, bundle):
+    if consumer.identity != host.identity or host.identity != bundle.identity:
+        raise ValueError("ELF class, byte order and machine must match")
+    soname = host.soname
+    if soname is None or bundle.soname != soname:
+        raise ValueError("host and bundle libraries must have the same ELF SONAME")
+    if soname not in consumer.needed:
+        raise ValueError(f"consumer does not declare {soname!r} as a direct dependency")
+
+    versions = set()
+    for provider, name, weak in consumer.requirements.values():
+        if provider == soname and not weak:
+            versions.add(name)
+    symbols = set()
+    for name, version, index in consumer.imports:
+        requirement = consumer.requirements.get(index)
+        if requirement is None or requirement[1] != version:
+            raise ValueError("cannot associate a versioned import with its ELF provider")
+        if requirement[0] == soname:
+            symbols.add((name, version))
+    if not versions and not symbols:
+        raise ValueError(f"no required versioned imports for {soname!r}")
+    if versions - host.definitions or symbols - host.exports:
+        raise ValueError(f"host library does not provide the required versioned interface for {soname!r}")
+
+    return {
+        "schema_version": 1,
+        "soname": soname,
+        "missing_versions": sorted(versions - bundle.definitions),
+        "missing_symbols": [
+            {"name": name, "version": version} for name, version in sorted(symbols - bundle.exports)
+        ],
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--consumer", type=Path, required=True, help="Linux ELF with a direct dependency on the library")
+    parser.add_argument("--host-library", type=Path, required=True, help="working library from the target Linux system")
+    parser.add_argument("--bundle-library", type=Path, required=True, help="selected AppDir library with the same SONAME")
+    parser.add_argument("--json", action="store_true", help="write a machine-readable report")
+    parser.add_argument("--version", action="version", version=f"appimage-lib-check {VERSION}")
+    args = parser.parse_args(argv)
+    try:
+        result = compare(readelf(args.consumer), readelf(args.host_library), readelf(args.bundle_library))
+    except ValueError as error:
+        print(f"appimage-lib-check: {error}", file=sys.stderr)
+        return 2
+
+    failed = bool(result["missing_versions"] or result["missing_symbols"])
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif failed:
+        print(f"{result['soname']!r} is missing required versioned interfaces in the bundle:")
+        for version in result["missing_versions"]:
+            print(f"  version {version!r}")
+        for symbol in result["missing_symbols"]:
+            print(f"  symbol {symbol['name']!r} at {symbol['version']!r}")
+    else:
+        print(f"{result['soname']!r} provides the required versioned interfaces")
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
